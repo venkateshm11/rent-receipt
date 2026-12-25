@@ -1,0 +1,601 @@
+rules_version = '2';
+
+// ===============================================================
+// Chennakeshava Nilaya - Rent Receipt Manager
+// Cloud Firestore Security Rules (Firebase Spark Plan / Standard)
+// ===============================================================
+//
+// Security Model:
+//   - Strict zero-public-access: default deny at root.
+//   - Authorization allowlist stored in owners/{uid} (managed solely
+//     via Firebase Console / Admin SDK; clients can only read their
+//     own allowlist entry to render an "Account Not Authorised" screen).
+//   - Timestamp fields validate `is timestamp` (rather than
+//     `== request.time`) to support JSON backup restore of historical
+//     records with their original timestamps, while actor fields
+//     (`createdBy`, `updatedBy`, `cancelledBy` on update) are bound
+//     strictly to `request.auth.uid`.
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: owners
+// Document ID: {uid} (Firebase Auth UID)
+// Fields (Admin SDK / Console managed only):
+//   - active: bool (required) - true grants full owner access
+//   [All client writes and list operations denied]
+//
+// Collection: settings
+// Document ID: property (writes restricted to 'property')
+// Fields:
+//   - propertyName: string (required, 1..120 chars)
+//   - totalFlats: int (required, 1..200)
+//   - flatNumbers: list<string> (required, size == totalFlats, boundary items 1..20 chars)
+//   - collectionStartDay: int (required, 1..28)
+//   - collectionEndDay: int (required, collectionStartDay..31)
+//   - receiptPrefix: string (required, 1..10 chars, ^[A-Z0-9-]+$)
+//   - authorisedSignatory: string (optional, 0..120 chars)
+//   - address: string (optional, 0..300 chars)
+//   - updatedAt: timestamp (required)
+//   - updatedBy: string (required, == request.auth.uid)
+//
+// Collection: tenants
+// Document ID: {tenantId}
+// Fields:
+//   - id: string (required, immutable, == tenantId, 1..120 chars)
+//   - name: string (required, 1..120 chars)
+//   - flatNumber: string (required, 1..20 chars)
+//   - whatsappNumber: string (required, E.164 format ^\+[1-9][0-9]{7,14}$)
+//   - monthlyRent: number (required, > 0 && <= 10000000)
+//   - status: string (required, in ['active', 'inactive'])
+//   - movedOutAt: timestamp | null (optional)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//   [Delete denied to preserve historical records]
+//
+// Collection: flatOccupancy
+// Document ID: {flatNumber}
+// Fields:
+//   - tenantId: string (required, 1..120 chars)
+//   - flatNumber: string (required, == docId, 1..20 chars)
+//   - updatedAt: timestamp (required)
+//
+// Collection: counters
+// Document ID: {yearId} (e.g., "2026")
+// Fields:
+//   - year: int (required, immutable, 2000..2100, string(year) == yearId)
+//   - lastNumber: int (required, >= 1, monotonically non-decreasing)
+//   - updatedAt: timestamp (required)
+//   [Delete denied to prevent receipt number collisions]
+//
+// Collection: payments
+// Document ID: {paymentId}
+// Fields:
+//   - id: string (required, immutable, == paymentId, 1..120 chars)
+//   - tenantId: string (required, immutable, 1..120 chars)
+//   - tenantNameSnapshot: string (required, immutable, 1..120 chars)
+//   - flatNumberSnapshot: string (required, immutable, 1..20 chars)
+//   - whatsappNumberSnapshot: string (optional, immutable, "" or E.164 ^\+[1-9][0-9]{7,14}$)
+//   - rentMonth: int (required, immutable, 1..12)
+//   - rentYear: int (required, immutable, 2000..2100)
+//   - monthlyRentSnapshot: number (required, immutable, > 0 && <= 10000000)
+//   - amountReceived: number (required, immutable, > 0 && <= 10000000)
+//   - paymentDate: string (required, immutable, ^[0-9]{4}-[0-9]{2}-[0-9]{2}$)
+//   - paymentMode: string (required, immutable, in ['Cash', 'UPI', 'Bank Transfer'])
+//   - transactionReference: string (required, immutable, 0..120 chars)
+//   - receiptNumber: string (required, immutable, 3..40 chars)
+//   - paymentType: string (required, immutable, in ['full', 'partial', 'additional'])
+//   - notes: string (optional, immutable, 0..500 chars)
+//   - idempotencyKey: string (required, immutable, 8..100 chars)
+//   - createdAt: timestamp (required, immutable)
+//   - createdBy: string (required, immutable, == request.auth.uid on create)
+//   - status: string (required, 'valid' -> 'cancelled' one-way transition only)
+//   - cancellationReason: string (required iff cancelled, 3..500 chars)
+//   - cancelledAt: timestamp (required iff cancelled)
+//   - cancelledBy: string (required iff cancelled, 1..128 chars; == request.auth.uid on update)
+//   [Create with status == 'cancelled' permitted for backup restore of historical records]
+//   [Delete denied to preserve payment history]
+//
+// Collection: paymentLocks
+// Document ID: {lockId}
+// Fields:
+//   - tenantId: string (required, immutable, 1..120 chars)
+//   - rentMonth: int (required, immutable, 1..12)
+//   - rentYear: int (required, immutable, 2000..2100)
+//   - activePaymentIds: list<string> (required, size <= 50, boundary items 1..120 chars)
+//   - totalValidAmount: number (required, >= 0 && <= 100000000)
+//   - monthlyRentSnapshot: number (required, > 0 && <= 10000000)
+//   - latestReceiptNumber: string (required, 0..40 chars)
+//   - updatedAt: timestamp (required)
+//   [Delete denied]
+//
+// Collection: receiptIdempotency
+// Document ID: {key}
+// Fields:
+//   - paymentId: string (required, 1..120 chars)
+//   - receiptNumber: string (required, 3..40 chars)
+//   - createdAt: timestamp (required)
+//   - createdBy: string (required, == request.auth.uid)
+//   [Update and delete denied]
+//
+// Collection: auditLogs
+// Document ID: {logId}
+// Fields:
+//   - action: string (required, 1..80 chars)
+//   - entityType: string (required, 1..40 chars)
+//   - entityId: string (required, 1..120 chars)
+//   - summary: string (required, 1..500 chars)
+//   - createdAt: timestamp (required)
+//   - createdBy: string (required, == request.auth.uid)
+//   - metadata: map (optional, size <= 10)
+//   [Append-only: update and delete denied]
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request has an authenticated Firebase Auth session.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user is an active owner in the allowlist.
+    // Authority is derived solely from Admin-managed owners/{uid} docs.
+    function isOwner() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/owners/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/owners/$(request.auth.uid)).data.active == true;
+    }
+
+    // Validate exact allowed keys and required keys on the target document.
+    function hasValidKeys(data, allowedKeys, requiredKeys) {
+      return data.keys().hasOnly(allowedKeys) &&
+        data.keys().hasAll(requiredKeys);
+    }
+
+    // Validate a required string field length (inclusive bounds).
+    function isStringBetween(val, minLen, maxLen) {
+      return val is string &&
+        val.size() >= minLen &&
+        val.size() <= maxLen;
+    }
+
+    // Validate an optional string field (absent, or string within bounds).
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) ||
+        (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // Validate an optional timestamp field (absent, null, or timestamp).
+    function isOptionalTimestampOrNull(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] is timestamp;
+    }
+
+    // Validate an integer within inclusive bounds.
+    function isIntBetween(val, minVal, maxVal) {
+      return val is int &&
+        val >= minVal &&
+        val <= maxVal;
+    }
+
+    // Ensure specified fields have not been modified on update.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate YYYY-MM-DD date string format.
+    // Note: regex verifies format only, not logical calendar dates (e.g., Feb 31).
+    function isValidPaymentDateFormat(dateStr) {
+      return dateStr is string &&
+        dateStr.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    // Validate receipt prefix (1..10 uppercase alphanumeric or hyphen).
+    function isValidReceiptPrefix(prefix) {
+      return isStringBetween(prefix, 1, 10) &&
+        prefix.matches('^[A-Z0-9-]+$');
+    }
+
+    // Validate E.164 WhatsApp phone number (e.g., +919876543210).
+    function isValidWhatsappNumber(num) {
+      return num is string &&
+        num.matches('^\\+[1-9][0-9]{7,14}$');
+    }
+
+    // ===============================================================
+    // Domain Validators (called on both create and update)
+    // ===============================================================
+
+    // Validate settings/property schema.
+    function isValidPropertySettings(data) {
+      let allowedKeys = [
+        'propertyName',
+        'totalFlats',
+        'flatNumbers',
+        'collectionStartDay',
+        'collectionEndDay',
+        'receiptPrefix',
+        'authorisedSignatory',
+        'address',
+        'updatedAt',
+        'updatedBy'
+      ];
+      let requiredKeys = [
+        'propertyName',
+        'totalFlats',
+        'flatNumbers',
+        'collectionStartDay',
+        'collectionEndDay',
+        'receiptPrefix',
+        'updatedAt',
+        'updatedBy'
+      ];
+      return hasValidKeys(data, allowedKeys, requiredKeys) &&
+        isStringBetween(data.propertyName, 1, 120) &&
+        isIntBetween(data.totalFlats, 1, 200) &&
+        data.flatNumbers is list &&
+        data.flatNumbers.size() == data.totalFlats &&
+        data.flatNumbers.size() >= 1 &&
+        isStringBetween(data.flatNumbers[0], 1, 20) &&
+        isStringBetween(data.flatNumbers[data.flatNumbers.size() - 1], 1, 20) &&
+        isIntBetween(data.collectionStartDay, 1, 28) &&
+        isIntBetween(data.collectionEndDay, data.collectionStartDay, 31) &&
+        isValidReceiptPrefix(data.receiptPrefix) &&
+        isOptionalString(data, 'authorisedSignatory', 120) &&
+        isOptionalString(data, 'address', 300) &&
+        data.updatedAt is timestamp &&
+        data.updatedBy is string &&
+        data.updatedBy == request.auth.uid;
+    }
+
+    // Validate tenants/{tenantId} schema.
+    function isValidTenant(data, tenantId) {
+      let allowedKeys = [
+        'id',
+        'name',
+        'flatNumber',
+        'whatsappNumber',
+        'monthlyRent',
+        'status',
+        'movedOutAt',
+        'createdAt',
+        'updatedAt'
+      ];
+      let requiredKeys = [
+        'id',
+        'name',
+        'flatNumber',
+        'whatsappNumber',
+        'monthlyRent',
+        'status',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasValidKeys(data, allowedKeys, requiredKeys) &&
+        isStringBetween(data.id, 1, 120) &&
+        data.id == tenantId &&
+        isStringBetween(data.name, 1, 120) &&
+        isStringBetween(data.flatNumber, 1, 20) &&
+        isValidWhatsappNumber(data.whatsappNumber) &&
+        data.monthlyRent is number &&
+        data.monthlyRent > 0 &&
+        data.monthlyRent <= 10000000 &&
+        data.status in ['active', 'inactive'] &&
+        isOptionalTimestampOrNull(data, 'movedOutAt') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validate flatOccupancy/{flatNumber} schema.
+    function isValidFlatOccupancy(data, docId) {
+      let keys = ['tenantId', 'flatNumber', 'updatedAt'];
+      return hasValidKeys(data, keys, keys) &&
+        isStringBetween(data.flatNumber, 1, 20) &&
+        data.flatNumber == docId &&
+        isStringBetween(data.tenantId, 1, 120) &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validate counters/{yearId} schema.
+    function isValidCounter(data, yearId) {
+      let keys = ['year', 'lastNumber', 'updatedAt'];
+      return hasValidKeys(data, keys, keys) &&
+        isIntBetween(data.year, 2000, 2100) &&
+        string(data.year) == yearId &&
+        data.lastNumber is int &&
+        data.lastNumber >= 1 &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validate absence of cancellation fields on a valid payment.
+    function hasNoCancellationFields(data) {
+      return !('cancellationReason' in data) &&
+        !('cancelledAt' in data) &&
+        !('cancelledBy' in data);
+    }
+
+    // Validate presence and schema of cancellation fields on a cancelled payment.
+    function hasValidCancellationFields(data) {
+      return 'cancellationReason' in data &&
+        isStringBetween(data.cancellationReason, 3, 500) &&
+        'cancelledAt' in data &&
+        data.cancelledAt is timestamp &&
+        'cancelledBy' in data &&
+        isStringBetween(data.cancelledBy, 1, 128);
+    }
+
+    // Validate payments/{paymentId} full schema (shared by create and update).
+    // Note: createdBy is checked against request.auth.uid specifically on create
+    // so an authorized co-owner can still cancel another owner's valid payment.
+    function isValidPaymentFields(data, paymentId) {
+      let allowedKeys = [
+        'id',
+        'tenantId',
+        'tenantNameSnapshot',
+        'flatNumberSnapshot',
+        'whatsappNumberSnapshot',
+        'rentMonth',
+        'rentYear',
+        'monthlyRentSnapshot',
+        'amountReceived',
+        'paymentDate',
+        'paymentMode',
+        'transactionReference',
+        'receiptNumber',
+        'paymentType',
+        'notes',
+        'idempotencyKey',
+        'createdAt',
+        'createdBy',
+        'status',
+        'cancellationReason',
+        'cancelledAt',
+        'cancelledBy'
+      ];
+      let requiredKeys = [
+        'id',
+        'tenantId',
+        'tenantNameSnapshot',
+        'flatNumberSnapshot',
+        'rentMonth',
+        'rentYear',
+        'monthlyRentSnapshot',
+        'amountReceived',
+        'paymentDate',
+        'paymentMode',
+        'transactionReference',
+        'receiptNumber',
+        'paymentType',
+        'idempotencyKey',
+        'createdAt',
+        'createdBy',
+        'status'
+      ];
+      return hasValidKeys(data, allowedKeys, requiredKeys) &&
+        isStringBetween(data.id, 1, 120) &&
+        data.id == paymentId &&
+        isStringBetween(data.tenantId, 1, 120) &&
+        isStringBetween(data.tenantNameSnapshot, 1, 120) &&
+        isStringBetween(data.flatNumberSnapshot, 1, 20) &&
+        (
+          !('whatsappNumberSnapshot' in data) ||
+          data.whatsappNumberSnapshot == '' ||
+          isValidWhatsappNumber(data.whatsappNumberSnapshot)
+        ) &&
+        isIntBetween(data.rentMonth, 1, 12) &&
+        isIntBetween(data.rentYear, 2000, 2100) &&
+        data.monthlyRentSnapshot is number &&
+        data.monthlyRentSnapshot > 0 &&
+        data.monthlyRentSnapshot <= 10000000 &&
+        data.amountReceived is number &&
+        data.amountReceived > 0 &&
+        data.amountReceived <= 10000000 &&
+        isValidPaymentDateFormat(data.paymentDate) &&
+        data.paymentMode in ['Cash', 'UPI', 'Bank Transfer'] &&
+        isStringBetween(data.transactionReference, 0, 120) &&
+        isStringBetween(data.receiptNumber, 3, 40) &&
+        data.paymentType in ['full', 'partial', 'additional'] &&
+        isStringBetween(data.idempotencyKey, 8, 100) &&
+        isOptionalString(data, 'notes', 500) &&
+        data.createdAt is timestamp &&
+        isStringBetween(data.createdBy, 1, 128) &&
+        (
+          (data.status == 'valid' && hasNoCancellationFields(data)) ||
+          (data.status == 'cancelled' && hasValidCancellationFields(data))
+        );
+    }
+
+    // Validate auditable one-way cancellation transition on payments/{paymentId}.
+    function isValidPaymentCancellation(newData, oldData) {
+      return oldData.status == 'valid' &&
+        newData.status == 'cancelled' &&
+        newData.diff(oldData).affectedKeys().hasOnly([
+          'status',
+          'cancellationReason',
+          'cancelledAt',
+          'cancelledBy'
+        ]) &&
+        hasValidCancellationFields(newData) &&
+        newData.cancelledBy == request.auth.uid;
+    }
+
+    // Validate paymentLocks/{lockId} schema.
+    function isValidPaymentLock(data) {
+      let keys = [
+        'tenantId',
+        'rentMonth',
+        'rentYear',
+        'activePaymentIds',
+        'totalValidAmount',
+        'monthlyRentSnapshot',
+        'latestReceiptNumber',
+        'updatedAt'
+      ];
+      return hasValidKeys(data, keys, keys) &&
+        isStringBetween(data.tenantId, 1, 120) &&
+        isIntBetween(data.rentMonth, 1, 12) &&
+        isIntBetween(data.rentYear, 2000, 2100) &&
+        data.activePaymentIds is list &&
+        data.activePaymentIds.size() <= 50 &&
+        (
+          data.activePaymentIds.size() == 0 ||
+          (
+            isStringBetween(data.activePaymentIds[0], 1, 120) &&
+            isStringBetween(data.activePaymentIds[data.activePaymentIds.size() - 1], 1, 120)
+          )
+        ) &&
+        data.totalValidAmount is number &&
+        data.totalValidAmount >= 0 &&
+        data.totalValidAmount <= 100000000 &&
+        data.monthlyRentSnapshot is number &&
+        data.monthlyRentSnapshot > 0 &&
+        data.monthlyRentSnapshot <= 10000000 &&
+        isStringBetween(data.latestReceiptNumber, 0, 40) &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validate receiptIdempotency/{key} schema.
+    function isValidReceiptIdempotency(data) {
+      let keys = ['paymentId', 'receiptNumber', 'createdAt', 'createdBy'];
+      return hasValidKeys(data, keys, keys) &&
+        isStringBetween(data.paymentId, 1, 120) &&
+        isStringBetween(data.receiptNumber, 3, 40) &&
+        data.createdAt is timestamp &&
+        data.createdBy is string &&
+        data.createdBy == request.auth.uid;
+    }
+
+    // Validate auditLogs/{logId} schema.
+    function isValidAuditLog(data) {
+      let allowedKeys = [
+        'action',
+        'entityType',
+        'entityId',
+        'summary',
+        'createdAt',
+        'createdBy',
+        'metadata'
+      ];
+      let requiredKeys = [
+        'action',
+        'entityType',
+        'entityId',
+        'summary',
+        'createdAt',
+        'createdBy'
+      ];
+      return hasValidKeys(data, allowedKeys, requiredKeys) &&
+        isStringBetween(data.action, 1, 80) &&
+        isStringBetween(data.entityType, 1, 40) &&
+        isStringBetween(data.entityId, 1, 120) &&
+        isStringBetween(data.summary, 1, 500) &&
+        data.createdAt is timestamp &&
+        data.createdBy is string &&
+        data.createdBy == request.auth.uid &&
+        (!('metadata' in data) || (data.metadata is map && data.metadata.size() <= 10));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Authorization Allowlist (managed via Firebase Console / Admin SDK only)
+    match /owners/{uid} {
+      // Allow a signed-in user to check only their own allowlist document.
+      allow get: if isAuthenticated() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    // 2. Property Settings (specifically settings/property)
+    match /settings/{settingId} {
+      allow read: if isOwner();
+      allow create, update: if isOwner() &&
+        settingId == 'property' &&
+        isValidPropertySettings(request.resource.data);
+      allow delete: if false;
+    }
+
+    // 3. Tenants (soft-deleted via status = 'inactive' + movedOutAt)
+    match /tenants/{tenantId} {
+      allow read: if isOwner();
+      allow create: if isOwner() &&
+        isValidTenant(request.resource.data, tenantId);
+      allow update: if isOwner() &&
+        isValidTenant(request.resource.data, tenantId) &&
+        areImmutableFieldsUnchanged(['id', 'createdAt']);
+      allow delete: if false;
+    }
+
+    // 4. Flat Occupancy Uniqueness Lock
+    match /flatOccupancy/{flatNumber} {
+      allow read: if isOwner();
+      allow create, update: if isOwner() &&
+        isValidFlatOccupancy(request.resource.data, flatNumber);
+      allow delete: if isOwner();
+    }
+
+    // 5. Sequential Receipt Number Counters (per year)
+    match /counters/{yearId} {
+      allow read: if isOwner();
+      allow create: if isOwner() &&
+        isValidCounter(request.resource.data, yearId);
+      allow update: if isOwner() &&
+        isValidCounter(request.resource.data, yearId) &&
+        request.resource.data.year == resource.data.year &&
+        request.resource.data.lastNumber >= resource.data.lastNumber;
+      allow delete: if false;
+    }
+
+    // 6. Payments (immutable ledger except one-way auditable cancellation)
+    match /payments/{paymentId} {
+      allow read: if isOwner();
+      allow create: if isOwner() &&
+        isValidPaymentFields(request.resource.data, paymentId) &&
+        request.resource.data.createdBy == request.auth.uid;
+      allow update: if isOwner() &&
+        isValidPaymentFields(request.resource.data, paymentId) &&
+        isValidPaymentCancellation(request.resource.data, resource.data);
+      allow delete: if false;
+    }
+
+    // 7. Payment Locks (duplicate-payment prevention per tenant/month/year)
+    match /paymentLocks/{lockId} {
+      allow read: if isOwner();
+      allow create: if isOwner() &&
+        isValidPaymentLock(request.resource.data);
+      allow update: if isOwner() &&
+        isValidPaymentLock(request.resource.data) &&
+        areImmutableFieldsUnchanged(['tenantId', 'rentMonth', 'rentYear']);
+      allow delete: if false;
+    }
+
+    // 8. Receipt Idempotency Keys (write-once)
+    match /receiptIdempotency/{key} {
+      allow read: if isOwner();
+      allow create: if isOwner() &&
+        isValidReceiptIdempotency(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // 9. Audit Logs (append-only)
+    match /auditLogs/{logId} {
+      allow read: if isOwner();
+      allow create: if isOwner() &&
+        isValidAuditLog(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // 10. Default Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
